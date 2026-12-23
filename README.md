@@ -42,6 +42,28 @@ Schemas mirror the consumer at
 (`internal/models/event.go` + `batch.go`). Producers MUST match — mismatched
 fields land in the DLQ.
 
+## Delivery
+
+With `Async: true` (what `ConfigFromEnv` sets), a publish queues the message in
+memory and returns at once. In the background, per topic and in order:
+
+- **A failed write is tried again** for up to `RetryFor` (2 minutes), with the
+  same bytes, so a copy keeps its `event_id` and `trace_id`. A consumer can get
+  the same message twice.
+- **What cannot work is not retried:** a message too large, no permission, an
+  invalid topic.
+- **The queue is capped** at `MaxPendingBytes` (32 MiB). At the cap, a publish
+  drops its message and returns `ErrQueueFull`. It never waits.
+- **Every message given up on is logged** through `Logf`, with its topic,
+  `event_id` and `trace_id`, never its content.
+
+⚠️ **Call `Close` before the process exits:** it sends what is queued, for up to
+`CloseTimeout` (10s). A `defer` does not run when a signal ends the process:
+handle SIGTERM, stop taking requests, then call `Close`.
+
+With `Async: false`, a publish waits for Kafka's confirmation and returns its
+error.
+
 ## Environment
 
 Reads the same variables `schoolaid-admin/config/kafka.php` reads:

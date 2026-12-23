@@ -2,6 +2,7 @@ package notifications
 
 import (
 	"errors"
+	"log"
 	"os"
 	"strings"
 	"time"
@@ -32,9 +33,27 @@ type Config struct {
 	// back to defaults defined in topics.go.
 	Topics Topics
 
-	// Async controls whether writes are fire-and-forget. Mirrors the
-	// Laravel side which dispatches a queued job. Defaults to true.
+	// Async queues the message in memory and returns at once; a failed send is
+	// tried again in the background. Defaults to true in ConfigFromEnv. Call
+	// Client.Close before the process exits, or what is queued is lost.
 	Async bool
+
+	// MaxPendingBytes caps the memory of an Async client's queue. At the cap a
+	// publish drops its message, logs it and returns ErrQueueFull. Defaults to
+	// 32 MiB.
+	MaxPendingBytes int
+
+	// RetryFor is how long an Async client keeps trying a message that failed.
+	// Defaults to 2 minutes.
+	RetryFor time.Duration
+
+	// CloseTimeout caps how long Close waits for an Async client's queue.
+	// Defaults to 10s.
+	CloseTimeout time.Duration
+
+	// Logf receives one line per message an Async client gives up on, with its
+	// topic, event_id and trace_id and never its content. Defaults to log.Printf.
+	Logf func(format string, args ...any)
 
 	// BatchTimeout maps to Kafka's linger.ms. Defaults to 20ms to match
 	// the Laravel KAFKA_LINGER_MS default.
@@ -96,6 +115,22 @@ func ConfigFromEnv() Config {
 	}
 	cfg.Topics = cfg.Topics.withDefaults()
 	return cfg
+}
+
+func (c Config) withQueueDefaults() Config {
+	if c.MaxPendingBytes <= 0 {
+		c.MaxPendingBytes = 32 << 20
+	}
+	if c.RetryFor <= 0 {
+		c.RetryFor = 2 * time.Minute
+	}
+	if c.CloseTimeout <= 0 {
+		c.CloseTimeout = 10 * time.Second
+	}
+	if c.Logf == nil {
+		c.Logf = log.Printf
+	}
+	return c
 }
 
 func (c *Config) validate() error {
