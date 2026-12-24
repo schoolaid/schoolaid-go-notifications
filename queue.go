@@ -19,6 +19,14 @@ var ErrQueueFull = errors.New("notifications: too many pending messages")
 // ErrClosed is returned by a publish after Close.
 var ErrClosed = errors.New("notifications: client is closed")
 
+// errTooOld is logged for a message that waited longer than Config.RetryFor.
+var errTooOld = errors.New("waited too long")
+
+// maxWriteBytes caps one write to what kafka.Writer sends in one piece per
+// partition. It sends a larger write in several, and when only the first of them
+// fails, the retry would put its messages behind the others.
+const maxWriteBytes = 1 << 20
+
 // messageOverhead approximates what a pending message costs besides its bytes.
 const messageOverhead = 256
 
@@ -112,7 +120,7 @@ func (q *sendQueue) run(t *topicQueue) {
 	for range t.wake {
 		for {
 			q.mu.Lock()
-			n := min(len(t.msgs), q.batchSize)
+			n := q.nextBatch(t.msgs)
 			batch := t.msgs[:n:n]
 			t.msgs = t.msgs[n:]
 			if len(t.msgs) == 0 {
@@ -132,41 +140,77 @@ func (q *sendQueue) run(t *topicQueue) {
 	}
 }
 
+// nextBatch is how many of msgs go in the next write: at least one, if any.
+func (q *sendQueue) nextBatch(msgs []kafka.Message) int {
+	n, size := 0, 0
+	for n < len(msgs) && n < q.batchSize {
+		size += messageSize(msgs[n])
+		if n > 0 && size > maxWriteBytes {
+			break
+		}
+		n++
+	}
+	return n
+}
+
+// release takes msgs, sent or dropped, off the count and lets their memory go:
+// the ones still queued share their array.
 func (q *sendQueue) release(msgs []kafka.Message) {
 	n := 0
 	for _, m := range msgs {
 		n += messageSize(m)
 	}
+	clear(msgs)
 	q.mu.Lock()
 	q.pending -= n
 	q.mu.Unlock()
 }
 
-// send delivers msgs, trying again for up to retryFor. The bytes of a message
-// never change between tries, so a copy keeps its event_id and trace_id.
+// send delivers msgs, oldest first, trying again until each is retryFor old. The
+// bytes of a message never change between tries, so a copy keeps its event_id and
+// trace_id.
 func (q *sendQueue) send(msgs []kafka.Message) {
-	start := time.Now()
+	var cause []error // why each one failed the last time; nil before the first
 	for {
+		if msgs, cause = q.dropExpired(msgs, cause); len(msgs) == 0 {
+			return
+		}
 		err := q.write(q.ctx, msgs...)
 		if err == nil {
 			return
 		}
-		failed, cause := q.dropHopeless(msgs, err)
-		if len(failed) == 0 {
+		if msgs, cause = q.dropHopeless(msgs, err); len(msgs) == 0 {
 			return
 		}
-		if q.ctx.Err() != nil || time.Since(start) >= q.retryFor {
-			for i, m := range failed {
-				q.logDropped(m, cause[i])
-			}
-			return
-		}
-		msgs = failed
 		select {
 		case <-time.After(q.retryPause):
 		case <-q.ctx.Done():
 		}
 	}
+}
+
+// dropExpired logs the messages there is no time left for, and returns the rest:
+// the ones queued more than retryFor ago (a late notice can mislead whoever gets
+// it), or all of them once Close has stopped waiting.
+func (q *sendQueue) dropExpired(msgs []kafka.Message, cause []error) ([]kafka.Message, []error) {
+	for len(msgs) > 0 {
+		var why error
+		switch {
+		case q.ctx.Err() != nil:
+			why = ErrClosed
+		case time.Since(msgs[0].Time) >= q.retryFor:
+			why = errTooOld
+		default:
+			return msgs, cause
+		}
+		if cause != nil {
+			why = fmt.Errorf("%w, last error: %w", why, cause[0])
+			cause = cause[1:]
+		}
+		q.logDropped(msgs[0], why)
+		msgs = msgs[1:]
+	}
+	return nil, nil
 }
 
 // dropHopeless logs the messages that would fail the same way every time and

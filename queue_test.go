@@ -5,13 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	kafka "github.com/segmentio/kafka-go"
+	"github.com/segmentio/kafka-go/protocol"
+	"github.com/segmentio/kafka-go/protocol/apiversions"
+	"github.com/segmentio/kafka-go/protocol/metadata"
 )
 
 // fakeKafka answers each write with answer(call, msgs); nil keeps the messages.
@@ -83,7 +88,7 @@ func testQueue(f *fakeKafka, cfg Config) (*sendQueue, *logged) {
 }
 
 func message(topic, id string) kafka.Message {
-	return kafka.Message{Topic: topic, Key: []byte(id),
+	return kafka.Message{Topic: topic, Key: []byte(id), Time: time.Now(),
 		Value:   []byte(`{"event_id":"ev-` + id + `","title":"SECRET TITLE","devices":["SECRET TOKEN"]}`),
 		Headers: []kafka.Header{{Key: "trace-id", Value: []byte("tr-" + id)}}}
 }
@@ -366,5 +371,213 @@ func TestCloseInterruptsThePauseBetweenTries(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("close waited for the pause")
+	}
+}
+
+// Age counts from the publish, not from the first try: what waits behind a batch
+// in trouble does not get a RetryFor of its own, and is not sent late.
+func TestAMessageIsNotSentOnceItIsRetryForOld(t *testing.T) {
+	const retryFor = 100 * time.Millisecond
+	back := time.Now().Add(3 * retryFor)
+	f := &fakeKafka{answer: func(context.Context, int, []kafka.Message) error {
+		if time.Now().Before(back) {
+			return io.EOF
+		}
+		return nil
+	}}
+	q, l := testQueue(f, Config{BatchSize: 1, RetryFor: retryFor})
+	add(t, q, "push", "1", "2", "3", "4", "5")
+	time.Sleep(time.Until(back) + 50*time.Millisecond)
+	add(t, q, "push", "new")
+	if err := q.close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.values("push"); got != "new" {
+		t.Errorf("Kafka got %q, want only the new one", got)
+	}
+	if len(l.lines) != 5 || !strings.Contains(l.lines[0], "event_id=ev-1") || !strings.Contains(l.lines[0], "waited too long, last error: EOF") {
+		t.Errorf("log %q", l.all())
+	}
+}
+
+// A Kafka that accepts the connection and never answers does not hold Close
+// longer than CloseTimeout, called once or twice.
+func TestCloseRespectsItsLimitWithAWriteInFlight(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	reached := make(chan struct{}, 100)
+	go fakeBroker(l, Topics{}.withDefaults().PushBatch, reached)
+
+	log := &logged{}
+	c, err := NewClient(Config{Brokers: l.Addr().String(), Enabled: true, Async: true, BatchTimeout: time.Millisecond,
+		CloseTimeout: 200 * time.Millisecond, Logf: log.logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.PublishPush(context.Background(), PushMessage{EventID: "ev-1", UserID: 1, Title: "x", Devices: []string{"d"}}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-reached:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the write never reached the broker")
+	}
+	start := time.Now()
+	for i := 0; i < 2; i++ {
+		if err := c.Close(); err == nil {
+			t.Error("Close said everything was sent")
+		}
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("Close took %s with a limit of 200ms", took)
+	}
+	if !strings.Contains(log.all(), "event_id=ev-1") {
+		t.Errorf("log %q", log.all())
+	}
+}
+
+// fakeBroker describes one topic, led by itself, and never answers a write.
+func fakeBroker(l net.Listener, topic string, reached chan<- struct{}) {
+	addr := l.Addr().(*net.TCPAddr)
+	for {
+		conn, err := l.Accept()
+		if err != nil {
+			return
+		}
+		go func() {
+			defer conn.Close()
+			for {
+				version, id, _, req, err := protocol.ReadRequest(conn)
+				if err != nil {
+					return
+				}
+				var res protocol.Message
+				switch req.(type) {
+				case *apiversions.Request:
+					res = &apiversions.Response{ApiKeys: []apiversions.ApiKeyResponse{
+						{ApiKey: int16(protocol.Produce), MaxVersion: 7}, {ApiKey: int16(protocol.Metadata), MaxVersion: 6},
+					}}
+				case *metadata.Request:
+					res = &metadata.Response{ControllerID: 1,
+						Brokers: []metadata.ResponseBroker{{NodeID: 1, Host: "127.0.0.1", Port: int32(addr.Port)}},
+						Topics: []metadata.ResponseTopic{{Name: topic, Partitions: []metadata.ResponsePartition{
+							{LeaderID: 1, ReplicaNodes: []int32{1}, IsrNodes: []int32{1}}}}}}
+				default:
+					reached <- struct{}{}
+					continue
+				}
+				if err := protocol.WriteResponse(conn, version, id, res); err != nil {
+					return
+				}
+			}
+		}()
+	}
+}
+
+// What is sent lets its memory go while the rest of the queue waits.
+func TestWhatIsSentFreesItsMemory(t *testing.T) {
+	const count, size = 200, 100 << 10 // 20 MB
+	hold := make(chan struct{})
+	sent := make(chan struct{})
+	f := &fakeKafka{}
+	n := 0
+	q, _ := testQueue(f, Config{BatchSize: 1})
+	q.write = func(context.Context, ...kafka.Message) error { // keeps nothing
+		if n++; n == count {
+			close(sent)
+			<-hold
+		}
+		return nil
+	}
+	heap := func() uint64 {
+		var m runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&m)
+		return m.HeapAlloc
+	}
+	before := heap()
+	msgs := make([]kafka.Message, count)
+	for i := range msgs {
+		msgs[i] = message("push", fmt.Sprint(i))
+		msgs[i].Value = make([]byte, size)
+		q.pending += messageSize(msgs[i])
+	}
+	tq := &topicQueue{msgs: msgs, wake: make(chan struct{}, 1)}
+	q.topics["push"] = tq
+	q.wg.Add(1)
+	go q.run(tq)
+	tq.signal()
+	msgs = nil
+	<-sent
+	if used := int64(heap()) - int64(before); used > count*size/4 {
+		t.Errorf("%d KB still in use with one message of %d KB left", used>>10, size>>10)
+	}
+	close(hold)
+	if err := q.close(); err != nil {
+		t.Fatal(err)
+	}
+	if q.pending != 0 {
+		t.Errorf("pending %d", q.pending)
+	}
+}
+
+// One write is one piece per partition for kafka.Writer, or a retry could put a
+// message behind a later one of the same key.
+func TestAWriteFitsInOnePiece(t *testing.T) {
+	var sizes []int
+	f := &fakeKafka{answer: func(_ context.Context, _ int, msgs []kafka.Message) error {
+		n := 0
+		for _, m := range msgs {
+			n += messageSize(m)
+		}
+		sizes = append(sizes, n)
+		if len(msgs) > 1 && n > maxWriteBytes {
+			t.Errorf("a write of %d messages has %d bytes", len(msgs), n)
+		}
+		return nil
+	}}
+	q, _ := testQueue(f, Config{BatchSize: 10000})
+	msgs := make([]kafka.Message, 0, 11)
+	for i := 0; i < 10; i++ {
+		m := message("push", fmt.Sprint(i))
+		m.Value = make([]byte, 300<<10)
+		msgs = append(msgs, m)
+	}
+	huge := message("push", "huge") // alone, for Kafka to refuse it and not the others
+	huge.Value = make([]byte, 2<<20)
+	for _, m := range append(msgs, huge) {
+		if err := q.add(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := q.close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.values("push"); got != "0 1 2 3 4 5 6 7 8 9 huge" {
+		t.Errorf("Kafka got %q in writes of %v bytes", got, sizes)
+	}
+	p, err := newKafkaProducer(Config{Brokers: "127.0.0.1:1", Async: true, Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.writer.BatchBytes != maxWriteBytes || p.writer.MaxAttempts != 1 {
+		t.Errorf("writer: BatchBytes %d, MaxAttempts %d", p.writer.BatchBytes, p.writer.MaxAttempts)
+	}
+}
+
+// Each dropped message is logged with what Kafka answered for it.
+func TestEachDropIsLoggedWithItsOwnCause(t *testing.T) {
+	f := &fakeKafka{answer: func(context.Context, int, []kafka.Message) error {
+		return kafka.WriteErrors{kafka.NotLeaderForPartition, io.ErrUnexpectedEOF}
+	}}
+	q, l := testQueue(f, Config{RetryFor: 30 * time.Millisecond})
+	q.retryPause = 40 * time.Millisecond // both are too old by the second try
+	q.send([]kafka.Message{message("push", "1"), message("push", "2")})
+	if len(l.lines) != 2 || !strings.Contains(l.lines[0], "event_id=ev-1") || !strings.Contains(l.lines[0], "Not Leader") ||
+		!strings.Contains(l.lines[1], "event_id=ev-2") || !strings.Contains(l.lines[1], "unexpected EOF") {
+		t.Errorf("log %q", l.all())
 	}
 }

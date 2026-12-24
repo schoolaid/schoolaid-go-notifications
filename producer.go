@@ -3,9 +3,9 @@ package notifications
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	kafka "github.com/segmentio/kafka-go"
@@ -25,6 +25,9 @@ type kafkaProducer struct {
 	queue        *sendQueue // Async only
 	writeTimeout time.Duration
 	enabled      bool
+
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func newKafkaProducer(cfg Config) (*kafkaProducer, error) {
@@ -55,7 +58,8 @@ func newKafkaProducer(cfg Config) (*kafkaProducer, error) {
 	if cfg.Async {
 		// ⚠️ NOT kafka.Writer's own Async: that one loses a whole batch, with no
 		// error, when the broker it is writing to dies.
-		w.MaxAttempts = 3 // the queue tries again on its own
+		w.MaxAttempts = 1 // the queue tries again, and knows when to stop
+		w.BatchBytes = maxWriteBytes
 		p.queue = newSendQueue(cfg.withQueueDefaults(), w.WriteMessages)
 	}
 	return p, nil
@@ -104,15 +108,23 @@ func (p *kafkaProducer) Produce(ctx context.Context, topic, key string, payload 
 	return p.writer.WriteMessages(ctx, msg)
 }
 
-// Close sends what is pending and closes the writer.
+// Close sends what is pending, for up to Config.CloseTimeout when Async, and
+// closes the writer.
 func (p *kafkaProducer) Close() error {
 	if p.writer == nil {
 		return nil
 	}
-	if p.queue != nil {
-		return errors.Join(p.queue.close(), p.writer.Close())
-	}
-	return p.writer.Close()
+	p.closeOnce.Do(func() {
+		if p.queue != nil {
+			if p.closeErr = p.queue.close(); p.closeErr != nil {
+				// The writer waits for the write in flight, long after the time is up.
+				go func() { _ = p.writer.Close() }()
+				return
+			}
+		}
+		p.closeErr = p.writer.Close()
+	})
+	return p.closeErr
 }
 
 func splitBrokers(s string) []string {

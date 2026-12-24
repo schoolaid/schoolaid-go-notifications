@@ -43,8 +43,9 @@ type Config struct {
 	// 32 MiB.
 	MaxPendingBytes int
 
-	// RetryFor is how long an Async client keeps trying a message that failed.
-	// Defaults to 2 minutes.
+	// RetryFor is how old a message of an Async client can get, counted from its
+	// publish. Older, it is dropped and logged instead of sent late; a write
+	// already under way is let finish. Defaults to 2 minutes.
 	RetryFor time.Duration
 
 	// CloseTimeout caps how long Close waits for an Async client's queue.
