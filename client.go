@@ -33,7 +33,8 @@ func NewClientWithProducer(p Producer, topics Topics) *Client {
 	return &Client{producer: p, topics: topics.withDefaults()}
 }
 
-// Close flushes and shuts down the underlying producer.
+// Close sends the queued messages, for up to Config.CloseTimeout, and shuts down
+// the underlying producer. Without it, a process that exits loses them.
 func (c *Client) Close() error {
 	if c.producer == nil {
 		return nil
